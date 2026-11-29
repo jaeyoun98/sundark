@@ -111,6 +111,27 @@ test("upload, render, generate, switch language, reload and reopen", async ({ pa
         }),
     )
     .toBeGreaterThan(100);
+  await test.step("Ctrl+wheel enlarges only the PDF around the pointer", async () => {
+    await page.locator("#fit-width").click();
+    const sheet = page.locator("#pdfview .pdfpage").first();
+    const before = await sheet.boundingBox();
+    const pane = await page.locator("#pdfview").boundingBox();
+    // An off-center pointer distinguishes pointer anchoring from zooming about the pane center.
+    const x = before.x + before.width * 0.35;
+    const y = before.y + Math.min(before.height, pane.height) * 0.35;
+    const viewport = () => page.evaluate(() => [innerWidth, devicePixelRatio, visualViewport.scale]);
+    const initialViewport = await viewport();
+    await page.mouse.move(x, y);
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -120);
+    await page.keyboard.up("Control");
+    await expect.poll(async () => (await sheet.boundingBox()).width).toBeGreaterThan(before.width);
+    const after = await sheet.boundingBox();
+    const scale = after.width / before.width;
+    expect(Math.abs((x - before.x) * scale - (x - after.x))).toBeLessThanOrEqual(1);
+    expect(Math.abs((y - before.y) * scale - (y - after.y))).toBeLessThanOrEqual(1);
+    expect(await viewport()).toEqual(initialViewport);
+  });
   await outputs(page, "研究の結果を説明する");
   const japaneseCalls = await (await request.get("/__e2e/calls")).json();
   expect(japaneseCalls["translate:Japanese"]).toBeGreaterThan(1);
