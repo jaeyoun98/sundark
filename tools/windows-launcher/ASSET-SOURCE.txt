@@ -1,0 +1,11 @@
+Sundark launcher icon
+
+Source: https://github.com/jmy-org/sundark/blob/9e9eaf82a03920c48bcc13e1c9644cbb7343fdca/site/assets/favicon.svg
+Live asset: https://jmy-org.github.io/sundark/assets/favicon.svg
+Upstream commit: 9e9eaf82a03920c48bcc13e1c9644cbb7343fdca
+
+Sundark.svg is the upstream brand mark, copied without changing the artwork.
+RenderIcon.cjs renders it in Chromium using its original Georgia italic lettering.
+MakeIcon.py packs the rendered 16, 24, 32, 48, 64, 128, and 256 pixel images into Sundark.ico.
+The ICO is embedded into the local launcher executable and used by the desktop shortcut.
+No separate asset license is stated in the upstream repository at this revision.

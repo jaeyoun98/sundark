@@ -1,0 +1,20 @@
+Sundark Launcher
+
+바탕화면의 Sundark 바로가기 또는 SundarkLauncher.exe를 더블클릭하세요.
+
+1. 수정한 fork (8744) 또는 기존 Sundark (8743)를 선택합니다.
+2. 실행하고 열기를 누릅니다. PDF 모델 준비가 끝나면 브라우저가 열립니다.
+3. 서버 종료 버튼으로 선택한 버전을 끌 수 있습니다.
+
+런처 창을 닫아도 서버는 계속 실행됩니다. 다시 열면 실행 상태를 확인할 수 있습니다.
+실행에 문제가 있으면 로그 보기를 누르세요.
+
+이 실행 파일은 현재 PC에 설치된 Sundark를 실행하는 런처입니다.
+기존 Sundark 폴더, Python 가상 환경, 실행 스크립트를 사용합니다.
+기존 버전: 사용자 폴더\sundark
+fork 버전: 이 런처가 들어 있는 저장소 (tools\windows-launcher의 상위 두 단계)
+fork는 저장소의 .venv에서 uvicorn app.main:app을 실행합니다. 처음에는 저장소 루트에서 uv sync로 환경을 설치하세요.
+논문 폴더는 사용자 폴더\sundark\papers이며, AI backend는 Sundark 설정에서 선택합니다.
+
+소스 코드: SundarkLauncher.cs
+다시 빌드: PowerShell에서 .\Build.ps1 실행
