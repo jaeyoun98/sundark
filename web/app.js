@@ -17,6 +17,7 @@ const S = {
   zoom: { mode: "width", pct: 100 },  // see "PDF zoom"
   // per page: {el, w1, h1 (size in points), canvas, textEl, rendered, gen, segs, translated, trLoading}
   pages: [],
+  widestPage: 0,  // document width in PDF points, independent of zoom
   pageObs: null,  // IntersectionObserver for rendering/translating
   dropObs: null,  // IntersectionObserver that frees the drawing of pages far from the view
   anatomyLoaded: false,
@@ -558,6 +559,7 @@ $("file").addEventListener("change", async (e) => {
 
 // ================= Open document =================
 async function openDoc(meta) {
+  cancelWheelZoom();
   S.docId = meta.doc_id;
   S.numPages = meta.num_pages;
   setTitle(meta.title + (meta.byline ? "  ·  " + meta.byline : "") + "  ·  " + meta.num_pages + " pages");
@@ -652,13 +654,15 @@ function resetObserver() {
 }
 
 async function buildPageShells() {
-  const view = $("pdfview");
-  view.innerHTML = "";
+  const stack = $("pdfpages");
+  stack.replaceChildren();
   S.pages = [];
+  S.widestPage = 0;
   resetObserver();
   for (let i = 0; i < S.numPages; i++) {
     const page = await S.pdf.getPage(i + 1);
     const vp = page.getViewport({ scale: 1 });  // in points; setScale() resizes the shell
+    S.widestPage = Math.max(S.widestPage, vp.width);
     const el = document.createElement("div");
     el.className = "pdfpage";
     el.style.width = vp.width * S.scale + "px";
@@ -668,7 +672,7 @@ async function buildPageShells() {
     const hlLayer = document.createElement("div");
     hlLayer.className = "hllayer";          // exists from the start -> highlight works pre-render
     el.appendChild(hlLayer);
-    view.appendChild(el);
+    stack.appendChild(el);
     S.pages.push({ el, hllayer: hlLayer, w1: vp.width, h1: vp.height, gen: 0, rendered: false,
       layoutLoaded: false, segs: null, translated: false, trLoading: false });
     S.pageObs.observe(el);
@@ -677,6 +681,7 @@ async function buildPageShells() {
 }
 
 function onPageVisible(entries) {
+  if (wheelGesture) return; // Settling the gesture re-observes the viewport.
   for (const e of entries) {
     if (!e.isIntersecting) continue;
     ensureRendered(+e.target.dataset.page);
@@ -684,6 +689,7 @@ function onPageVisible(entries) {
 }
 
 function onPageFar(entries) {
+  if (wheelGesture) return;
   for (const e of entries) {
     if (!e.isIntersecting) stopRender(S.pages[+e.target.dataset.page], true);
   }
@@ -1754,19 +1760,34 @@ function showZoom() {
 }
 
 function setZoom(z, anchor) {
+  const hadPreview = cancelWheelZoom();
   S.zoom = z;
   try { localStorage.setItem("pdfZoom", JSON.stringify(z)); } catch (e) {}
-  if (S.pdf && S.pages.length) setScale(zoomScale(), anchor);
+  if (S.pdf && S.pages.length) {
+    const changed = setScale(zoomScale(), anchor);
+    if (!changed && hadPreview) observePages();
+  }
   showZoom();
 }
 
 // One step up or down from the current zoom, which a fit mode may have left between steps.
 function stepZoom(dir) {
-  const cur = S.scale / PT_PX * 100;
+  const cur = wheelGesture?.pct ?? (S.scale / PT_PX * 100);
   const next = dir > 0
     ? ZOOM_STEPS.find((p) => p > cur + 0.5)
     : [...ZOOM_STEPS].reverse().find((p) => p < cur - 0.5);
   if (next) setZoom({ mode: "pct", pct: next });
+}
+
+// Pages are stacked in document order. A gap belongs to the page above it.
+function pageAtY(y) {
+  let lo = 0, hi = S.pages.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (S.pages[mid].el.getBoundingClientRect().top <= y) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
 }
 
 // "3 / 16" in the PDF bar: the page at the middle of the view, of all pages. The pages are
@@ -1775,12 +1796,8 @@ function showPageNum() {
   if (!S.pages.length) { $("page-num").textContent = ""; return; }
   const view = $("pdfview"), vb = view.getBoundingClientRect();
   const mid = vb.top + view.clientHeight / 2;
-  let lo = 0, hi = S.pages.length - 1;  // the last page whose top is above the middle
-  while (lo < hi) {
-    const m = (lo + hi + 1) >> 1;
-    if (S.pages[m].el.getBoundingClientRect().top <= mid) lo = m; else hi = m - 1;
-  }
-  $("page-num").textContent = `${lo + 1} / ${S.pages.length}`;
+  const label = `${pageAtY(mid) + 1} / ${S.pages.length}`;
+  if ($("page-num").textContent !== label) $("page-num").textContent = label;
 }
 let pageNumFrame = 0;
 $("pdfview").addEventListener("scroll", () => {
@@ -1794,39 +1811,81 @@ $("fit-page").addEventListener("click", () => setZoom({ mode: "page", pct: S.zoo
 
 // Only the PDF pane consumes Ctrl+wheel (including trackpad pinch). Everywhere else the
 // browser keeps its normal whole-app zoom. Coalesce high-frequency input into one redraw.
-let wheelZoomFrame = 0, wheelZoomDelta = 0, wheelZoomAnchor;
-$("pdfview").addEventListener("wheel", (e) => {
-  if (!e.ctrlKey || !e.cancelable || !S.pdf || !S.pages.length || !e.deltaY) return;
+const WHEEL_ZOOM_GAIN = 0.006, WHEEL_SETTLE_MS = 150;
+let wheelGesture = null;
+const wheelPane = $("pdfview");
+// Keep the preview inside the same horizontal scroll limits as the committed page layout.
+function previewOffsetX(g, scale, ratio) {
+  const left = Math.max(0, (g.paneWidth - g.widthPt * scale) / 2);
+  const maxScroll = Math.max(0, S.widestPage * scale - g.paneWidth);
+  const target = left + (g.pointerX - g.pageLeft) * ratio - (g.pointerX - g.scrollLeft);
+  const scroll = Math.max(0, Math.min(maxScroll, target));
+  return left - scroll + g.scrollLeft - g.pageLeft * ratio;
+}
+
+function onPdfWheel(e) {
+  // A trackpad can switch from scroll to pinch without a Control keydown.
+  if (!e.ctrlKey) return;
+  if (!e.cancelable || !S.pdf || !S.pages.length || !e.deltaY) return;
   e.preventDefault();  // also at the zoom limits: never fall through to browser zoom here
-  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? $("pdfview").clientHeight : 1;
-  wheelZoomDelta += e.deltaY * unit;
-  wheelZoomAnchor = { x: e.clientX, y: e.clientY };
-  if (wheelZoomFrame) return;
-  wheelZoomFrame = requestAnimationFrame(() => {
-    wheelZoomFrame = 0;
-    const delta = Math.max(-100, Math.min(100, wheelZoomDelta));
-    wheelZoomDelta = 0;
-    if (!S.pdf || !S.pages.length) return;
-    // setScale may skip a tiny redraw; keep accumulating from the requested zoom.
-    const currentPct = S.zoom.mode === "pct" ? S.zoom.pct : S.scale / PT_PX * 100;
-    const pct = Math.max(ZOOM_STEPS[0], Math.min(ZOOM_STEPS[ZOOM_STEPS.length - 1],
-      currentPct * Math.exp(-delta * 0.002)));
-    setZoom({ mode: "pct", pct }, wheelZoomAnchor);
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? wheelPane.clientHeight : 1;
+  const delta = Math.max(-100, Math.min(100, e.deltaY * unit));
+  const stack = $("pdfpages");
+  if (!wheelGesture) {
+    const rect = stack.getBoundingClientRect();
+    const page = S.pages[pageAtY(e.clientY)];
+    const pageLeft = page.el.getBoundingClientRect().left - rect.left;
+    stack.style.transformOrigin = `0 ${e.clientY - rect.top}px`;
+    stack.style.pointerEvents = "none"; // Text hit boxes use the committed scale.
+    wheelGesture = {
+      anchor: { x: e.clientX, y: e.clientY }, pct: S.scale / PT_PX * 100, frame: 0, timer: 0,
+      paneWidth: wheelPane.clientWidth, scrollLeft: wheelPane.scrollLeft, scrollTop: wheelPane.scrollTop,
+      pointerX: e.clientX - rect.left, pageLeft, widthPt: page.w1,
+    };
+  }
+  const g = wheelGesture;
+  // Integrate input independently of the display's refresh rate; only paint once per frame.
+  g.pct = Math.max(ZOOM_STEPS[0], Math.min(ZOOM_STEPS[ZOOM_STEPS.length - 1],
+    g.pct * Math.exp(-delta * WHEEL_ZOOM_GAIN)));
+  if (!g.frame) g.frame = requestAnimationFrame(() => {
+    g.frame = 0;
+    const scale = g.pct / 100 * PT_PX, ratio = scale / S.scale;
+    stack.style.transform = `translateX(${previewOffsetX(g, scale, ratio)}px) scale(${ratio})`;
+    $("zoom-pct").textContent = Math.round(g.pct) + "%";
   });
-}, { passive: false });
+  clearTimeout(g.timer);
+  g.timer = setTimeout(() => {
+    // Momentum scrolling can move the document beneath the fixed preview origin.
+    setZoom({ mode: "pct", pct: g.pct }, {
+      x: g.anchor.x + g.scrollLeft - wheelPane.scrollLeft,
+      y: g.anchor.y + g.scrollTop - wheelPane.scrollTop,
+    });
+  }, WHEEL_SETTLE_MS);
+}
+wheelPane.addEventListener("wheel", onPdfWheel, { passive: false });
+
+// A document switch discards the preview; a zoom command replaces it with one committed scale.
+function cancelWheelZoom() {
+  if (!wheelGesture) return false;
+  if (wheelGesture.frame) cancelAnimationFrame(wheelGesture.frame);
+  clearTimeout(wheelGesture.timer);
+  $("pdfpages").style.transform = "";
+  $("pdfpages").style.pointerEvents = "";
+  wheelGesture = null;
+  return true;
+}
 
 // Resize every page to scale `ns` in place and keep the point under the pointer (or the
 // middle of the view for buttons/refitting) where it is. The pages keep their layout,
 // sentences and translation state (rebuilding S.pages would orphan a translation still in
 // progress); only their drawing is redone, near the view first.
 function setScale(ns, anchor) {
-  if (Math.abs(ns - S.scale) < 0.001) return;
+  if (Math.abs(ns - S.scale) < 0.001) return false;
   const view = $("pdfview"), vb = view.getBoundingClientRect();
   const ax = anchor ? anchor.x : vb.left + view.clientWidth / 2;
   const ay = anchor ? anchor.y : vb.top + view.clientHeight / 2;
   // the page under the anchor (or the last one above it) and the anchor's place on it, in points
-  let at = 0;
-  for (let i = 1; i < S.pages.length && S.pages[i].el.getBoundingClientRect().top <= ay; i++) at = i;
+  const at = pageAtY(ay);
   const r0 = S.pages[at].el.getBoundingClientRect();
   const fx = (ax - r0.left) / S.scale, fy = (ay - r0.top) / S.scale;
   clearPdfHover();
@@ -1834,19 +1893,20 @@ function setScale(ns, anchor) {
   for (const P of S.pages) {
     P.el.style.width = P.w1 * ns + "px";
     P.el.style.height = P.h1 * ns + "px";
-    P.hllayer.innerHTML = "";  // drawn for the old scale
+    P.hllayer.innerHTML = "";
     stopRender(P, false);
   }
   const r1 = S.pages[at].el.getBoundingClientRect();
   view.scrollLeft += r1.left + fx * ns - ax;
   view.scrollTop += r1.top + fy * ns - ay;
   observePages();
+  return true;
 }
 
 // ================= Resizable panels =================
 // The pane changed size: a fit mode refits, a fixed percentage stays.
 function refitPdf() {
-  if (!S.pdf || !S.pages.length || S.zoom.mode === "pct") return;
+  if (wheelGesture || !S.pdf || !S.pages.length || S.zoom.mode === "pct") return;
   const ns = zoomScale();
   if (Math.abs(ns - S.scale) < 0.03) return;
   setScale(ns);

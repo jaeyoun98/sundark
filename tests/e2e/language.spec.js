@@ -114,6 +114,18 @@ test("upload, render, generate, switch language, reload and reopen", async ({ pa
   await test.step("Ctrl+wheel enlarges only the PDF around the pointer", async () => {
     await page.locator("#fit-width").click();
     const sheet = page.locator("#pdfview .pdfpage").first();
+    const view = page.locator("#pdfview");
+    const body = view.locator("canvas").first();
+    const box = await body.boundingBox();
+    const pointer = { x: box.x + 90, y: box.y + 70 };
+    await page.mouse.move(pointer.x, pointer.y);
+    expect(await page.evaluate(({ x, y }) =>
+      document.elementFromPoint(x, y).closest("[title]")?.title || "", pointer)).toBe("");
+    const initialZoom = await page.locator("#zoom-pct").textContent();
+    await page.mouse.wheel(0, 48);
+    await page.mouse.wheel(0, 48);
+    await expect.poll(() => view.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    await expect(page.locator("#zoom-pct")).toHaveText(initialZoom);
     const before = await sheet.boundingBox();
     const pane = await page.locator("#pdfview").boundingBox();
     // An off-center pointer distinguishes pointer anchoring from zooming about the pane center.
@@ -122,15 +134,48 @@ test("upload, render, generate, switch language, reload and reopen", async ({ pa
     const viewport = () => page.evaluate(() => [innerWidth, devicePixelRatio, visualViewport.scale]);
     const initialViewport = await viewport();
     await page.mouse.move(x, y);
+    // Capture the visible preview before waiting for the committed layout. Removing
+    // previews entirely would still pass a test that only inspects the final width.
+    await sheet.evaluate((el) => {
+      const observer = new MutationObserver(() => {
+        const rect = el.getBoundingClientRect();
+        if (Math.abs(rect.width - el.offsetWidth) < 1) return;
+        el.dataset.previewRect = JSON.stringify({ x: rect.x, y: rect.y, width: rect.width });
+        observer.disconnect();
+      });
+      observer.observe(el.parentElement, { attributes: true, attributeFilter: ["style"] });
+    });
     await page.keyboard.down("Control");
     await page.mouse.wheel(0, -120);
     await page.keyboard.up("Control");
-    await expect.poll(async () => (await sheet.boundingBox()).width).toBeGreaterThan(before.width);
+    // Wait for committed page geometry, not just a transient compositor transform.
+    await expect.poll(() => sheet.evaluate((el) => el.offsetWidth)).toBeGreaterThan(before.width + 1);
     const after = await sheet.boundingBox();
+    const preview = JSON.parse(await sheet.getAttribute("data-preview-rect"));
+    for (const key of ["x", "y", "width"]) {
+      expect(Math.abs(preview[key] - after[key])).toBeLessThanOrEqual(1);
+    }
     const scale = after.width / before.width;
     expect(Math.abs((x - before.x) * scale - (x - after.x))).toBeLessThanOrEqual(1);
     expect(Math.abs((y - before.y) * scale - (y - after.y))).toBeLessThanOrEqual(1);
     expect(await viewport()).toEqual(initialViewport);
+    // A trackpad pinch has no physical Control keydown. Verify the PDF, not the tab, shrinks.
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      await cdp.send("Input.synthesizePinchGesture", {
+        x, y, scaleFactor: 0.8, gestureSourceType: "mouse",
+      });
+      await expect.poll(() => sheet.evaluate((el) => el.offsetWidth)).toBeLessThan(after.width - 1);
+      // A stretched old bitmap would have the right CSS width but the wrong pixel count.
+      await expect.poll(() => sheet.evaluate((el) => {
+        const canvas = el.querySelector("canvas");
+        return !!el.querySelector(".textlayer span") && !!canvas &&
+          Math.abs(canvas.width - el.getBoundingClientRect().width * devicePixelRatio) < 2;
+      })).toBe(true);
+      expect(await viewport()).toEqual(initialViewport);
+    } finally {
+      await cdp.detach();
+    }
   });
   await outputs(page, "研究の結果を説明する");
   const japaneseCalls = await (await request.get("/__e2e/calls")).json();

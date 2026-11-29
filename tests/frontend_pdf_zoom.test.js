@@ -11,8 +11,10 @@ const code = src.slice(
 
 function fixture() {
   const listeners = new Map(),
-    frames = [],
+    frames = new Map(),
     saved = new Map();
+  const timers = new Map();
+  let timerId = 0;
   const view = {
     clientWidth: 600,
     clientHeight: 500,
@@ -21,7 +23,8 @@ function fixture() {
     getBoundingClientRect: () => ({ left: 100, top: 80 }),
   };
   const elements = new Map([["pdfview", view]]);
-  const S = { pdf: {}, scale: 2, zoom: { mode: "pct", pct: 150 }, page1: { w: 600, h: 800 } };
+  elements.set("pdfpages", { style: {}, getBoundingClientRect: view.getBoundingClientRect });
+  const S = { pdf: {}, scale: 2, zoom: { mode: "pct", pct: 150 }, page1: { w: 600, h: 800 }, widestPage: 600 };
   S.pages = Array.from({ length: 3 }, (_, i) => {
     const P = {
       w1: 600,
@@ -46,11 +49,18 @@ function fixture() {
     if (!elements.has(id)) elements.set(id, { classList: { toggle() {} } });
     const el = elements.get(id);
     el.addEventListener = (event, fn, options) => listeners.set(`${id}:${event}`, { fn, options });
+    el.removeEventListener = (event, fn) => {
+      const key = `${id}:${event}`;
+      if (listeners.get(key)?.fn === fn) listeners.delete(key);
+    };
     return el;
   };
   const context = {
     S,
     $,
+    window: new EventTarget(),
+    setTimeout: (fn) => { timers.set(++timerId, fn); return timerId; },
+    clearTimeout: (id) => timers.delete(id),
     clearPdfHover() {},
     stopRender() {},
     observePages() {},
@@ -59,9 +69,10 @@ function fixture() {
       setItem: (key, value) => saved.set(key, value),
     },
     requestAnimationFrame: (fn) => {
-      frames.push(fn);
-      return frames.length;
+      frames.set(++timerId, fn);
+      return timerId;
     },
+    cancelAnimationFrame: (id) => frames.delete(id),
   };
   vm.createContext(context);
   vm.runInContext(code, context);
@@ -89,8 +100,11 @@ function fixture() {
     listeners,
     saved,
     wheel,
+    settle: () => {
+      for (const [id, fn] of timers) { timers.delete(id); fn(); }
+    },
     flush: () => {
-      while (frames.length) frames.shift()();
+      for (const [id, fn] of frames) { frames.delete(id); fn(); }
     },
   };
 }
@@ -106,12 +120,13 @@ function close(a, b) {
 // Input stays local to the PDF; plain scrolling, empty PDFs and noncancelable events pass through.
 {
   const f = fixture();
-  assert.equal(f.listeners.get("pdfview:wheel").options.passive, false);
-  assert.equal(
-    [...f.listeners.keys()].filter((key) => key.endsWith(":wheel")).join(),
-    "pdfview:wheel",
-  );
-  for (const overrides of [{ ctrlKey: false }, { cancelable: false }, { deltaY: 0 }]) {
+  assert.equal(f.wheel({ ctrlKey: false }).defaultPrevented, false);
+  assert.equal(f.wheel().defaultPrevented, true);
+  f.flush();
+}
+{
+  const f = fixture();
+  for (const overrides of [{ cancelable: false }, { deltaY: 0 }]) {
     assert.equal(f.wheel(overrides).defaultPrevented, false);
   }
   f.S.pdf = null;
@@ -130,6 +145,8 @@ function close(a, b) {
   const before = point(f, 1, 310, 360);
   assert.equal(f.wheel().defaultPrevented, true);
   f.flush();
+  assert.equal(f.S.scale, 2, "pinch preview must not resize page shells");
+  f.settle();
   assert.ok(f.S.scale > 2);
   const after = point(f, 1, 310, 360);
   close(before.x, after.x);
@@ -142,6 +159,7 @@ function close(a, b) {
   const enlarged = f.S.scale;
   f.wheel({ deltaY: 40 });
   f.flush();
+  f.settle();
   assert.ok(f.S.scale < enlarged);
   close(f.S.scale, 2);
 }
@@ -151,9 +169,11 @@ function close(a, b) {
   const f = fixture();
   f.wheel({ deltaY: -1, deltaMode: 1 });
   f.flush();
+  f.settle();
   const pixels = fixture();
   pixels.wheel({ deltaY: -16 });
   pixels.flush();
+  pixels.settle();
   close(f.S.scale, pixels.S.scale);
   const burst = fixture();
   let redraws = 0;
@@ -161,12 +181,46 @@ function close(a, b) {
   burst.wheel({ deltaY: -20 });
   burst.wheel({ deltaY: -20 });
   burst.flush();
-  assert.equal(redraws, 1);
-  close(burst.S.scale, 2 * Math.exp(40 * 0.002));
+  burst.wheel({ deltaY: 20 });
+  burst.flush();
+  assert.equal(redraws, 0, "keep existing pixels throughout consecutive zoom frames");
+  burst.settle();
+  assert.equal(redraws, 1, "draw at the settled scale");
+  close(burst.S.scale, 2 * Math.exp(20 * 0.006));
   const page = fixture();
   page.wheel({ deltaY: -1, deltaMode: 2 });
   page.flush();
-  close(page.S.scale, 2 * Math.exp(100 * 0.002));
+  page.settle();
+  close(page.S.scale, 2 * Math.exp(100 * 0.006));
+}
+
+// Device refresh rate changes frame grouping, not the distance the same gesture travels.
+{
+  const scales = [true, false].map((paintEachEvent) => {
+    const f = fixture();
+    for (const deltaY of [-60, -55, 25]) {
+      f.wheel({ deltaY });
+      if (paintEachEvent) f.flush();
+    }
+    f.flush();
+    f.settle();
+    return f.S.scale;
+  });
+  close(scales[0], scales[1]);
+}
+
+// An explicit zoom command wins even if the gesture still has callbacks queued.
+for (const previewPainted of [false, true]) {
+  const f = fixture();
+  f.wheel({ deltaY: -40 });
+  if (previewPainted) f.flush();
+  f.listeners.get("fit-width:click").fn();
+  const fittedScale = f.S.scale;
+  f.flush();
+  f.settle();
+  assert.equal(f.S.zoom.mode, "width");
+  assert.equal(f.S.scale, fittedScale);
+  assert.equal(f.context.$("pdfpages").style.transform, "");
 }
 
 // Slow pinches must accumulate across frames even when each change is too small to redraw.
@@ -181,7 +235,8 @@ for (const deltaY of [-0.1, 0.1]) {
     assert.equal(f.wheel({ deltaY }).defaultPrevented, true);
     f.flush();
   }
-  const expected = initial * Math.exp(-100 * deltaY * 0.002);
+  f.settle();
+  const expected = initial * Math.exp(-100 * deltaY * 0.006);
   close((f.S.zoom.pct / 100) * (96 / 72), expected);
   assert.ok(
     Math.abs(f.S.scale - expected) < 0.001,
@@ -201,7 +256,8 @@ for (const deltaY of [-0.1, 0.1]) {
     f.wheel({ deltaY: 0.1 });
     f.flush();
   }
-  close((f.S.zoom.pct / 100) * (96 / 72), initial * Math.exp(-0.02));
+  f.settle();
+  close((f.S.zoom.pct / 100) * (96 / 72), initial * Math.exp(-0.06));
 }
 
 // At both limits Ctrl+wheel still cannot trigger whole-app zoom. Buttons retain center anchoring.
@@ -211,6 +267,7 @@ for (const deltaY of [-0.1, 0.1]) {
     f.context.setZoom({ mode: "pct", pct });
     assert.equal(f.wheel({ deltaY: pct === 50 ? 100 : -100 }).defaultPrevented, true);
     f.flush();
+    f.settle();
     close(f.S.scale, (pct / 100) * (96 / 72));
   }
   const buttons = fixture(),
